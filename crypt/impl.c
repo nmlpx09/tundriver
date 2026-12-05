@@ -50,6 +50,13 @@ static void gen_prga(u8* prga, size_t lprga, u64 iv) {
     i = 0;
     j = 0;
 
+    for (size_t k = 0; k < 3072; k++) {
+        i = i + 1;
+        j = j + s[i];
+
+        swap_u8(&s[i], &s[j]);
+    }
+
     for (size_t k = 0; k < lprga; k++) {
         i = i + 1;
         j = j + s[i];
@@ -63,19 +70,17 @@ static int crypt(struct sk_buff* skb, u64 iv)
 {
     u8* data = skb->data;
     const size_t len = skb_headlen(skb);
-    const size_t lprga_off = 3072;
-    const size_t lprga = lprga_off + len;
 
-    u8* prga = kmalloc(lprga, GFP_KERNEL);
+    u8* prga = kmalloc(len, GFP_KERNEL);
 
     if (unlikely(!prga)) {
         return -ENOMEM;
     }
 
-    gen_prga(prga, lprga, iv);
+    gen_prga(prga, len, iv);
 
-    for (size_t i = 0, j = lprga_off; i < len; ++i, ++j) {
-        data[i] ^= prga[j];
+    for (size_t i = 0; i < len; ++i) {
+        data[i] ^= prga[i];
     }
 
     kfree_sensitive(prga);
