@@ -5,9 +5,7 @@
 #include <linux/types.h>
 
 struct crypt_ctx {
-    u8* prga;
-    size_t lprga;
-    u32 rskey;
+    u64 rskey;
 };
 
 #endif

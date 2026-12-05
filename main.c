@@ -28,7 +28,7 @@
 #include "types.h"
 
 #define DEV_NAME "tnet%d"
-#define MTU 1468
+#define MTU 1464
 #define RING_SIZE 4096
 #define BATCH 32
 
@@ -320,7 +320,7 @@ static void dsetup(struct net_device* dev)
     dev->flags &= ~IFF_MULTICAST;
     dev->pcpu_stat_type = NETDEV_PCPU_STAT_DSTATS;
     dev->mtu = MTU;
-    dev->needed_headroom = sizeof(struct iphdr) + sizeof(struct udphdr) + sizeof(__be32);
+    dev->needed_headroom = sizeof(struct iphdr) + sizeof(struct udphdr) + sizeof(__be64);
 
     eth_hw_addr_random(dev);
 }

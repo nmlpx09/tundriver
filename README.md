@@ -21,13 +21,11 @@ Linux kernel module that creates a virtual network interface encapsulating IPv4 
 
 ```
 tx: ndo_start_xmit → skb_orphan → ptr_ring_produce_bh → queue_work_on(cpu)
-         worker: ptr_ring_consume_batched_bh → ensure_writable + linearize → strip eth → validate IPv4 → encrypt (XOR + prepend rs masked with rskey) → resolve peer → UDP send
+         worker: ptr_ring_consume_batched_bh → ensure_writable + linearize → strip eth → validate IPv4 → encrypt → resolve peer → UDP send
 
 rx: UDP recv (encap_rcv) → ptr_ring_produce_bh → queue_work_on(cpu)
-         worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt (unmask rs with rskey + XOR) → validate IPv4 → add eth header → netif_receive_skb_list
+         worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt → validate IPv4 → add eth header → netif_receive_skb_list
 ```
-
-Encryption is RC4 (stream cipher) keyed by the `key` module parameter. At module load, `crypt_init` runs the RC4 KSA (key scheduling) + PRGA (keystream generation) once to pre-generate a fixed 1 MiB keystream buffer (`1024 * 1024` bytes). Each packet is encrypted by XORing its payload with this pre-computed keystream starting at a random offset: `data[i] ^= prga[(rs + i) % lprga]`, where `rs` is a random 32-bit seed (`get_random_u32`) generated per-packet. The seed is prepended to the encrypted payload in big-endian via `skb_push` as `cpu_to_be32(rs ^ ctx->rskey)`, where `rskey` is a per-session 32-bit value derived from the password as the first 4 bytes of SHA-256 (`hash32` in `crypt/impl.c`, using the in-kernel `sha256()` from `<crypto/sha2.h>`; the on-stack digest is wiped with `memzero_explicit`). `rskey` masks the seed on the wire so the raw RC4 offset isn't transmitted in the clear; both peers compute the same `rskey` from the shared password, so the receiver recovers `rs = be32_to_cpu(...) ^ ctx->rskey` before XOR-decrypting. RC4 is symmetric, so encrypt and decrypt are the same XOR operation. The random `rs` prevents keystream reuse across packets, but there is **no MAC/integrity** — an attacker can flip ciphertext bits without detection. The server mode resolves the destination per-packet by looking up the inner IPv4 destination in the IPS table (rhashtable, RCU-protected lookup).
 
 TX is asynchronous: `ndo_start_xmit` enqueues skbs into a `ptr_ring` (lockless MPMC ring buffer) and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), encrypt, resolve the peer (server: IPS lookup; client: static endpoint), and send via `udp_tunnel_xmit_skb`. Round-robin CPU distribution parallelises encryption across cores.
 
@@ -75,7 +73,7 @@ make server && sudo make install_module && sudo make install_server
 | `dest_ip`   | charp  | 0444        | Destination IP address  |
 | `dest_port` | int    | 0444        | Destination UDP port    |
 | `src_port`  | int    | 0444        | Source UDP port         |
-| `key`       | charp  | 0444        | RC4 encryption key      |
+| `key`       | charp  | 0444        | Encryption key          |
 
 ## Usage
 
@@ -118,9 +116,9 @@ main.c           Module init/exit, netdevice ops, encap_rcv, async TX/RX (ptr_ri
 types.h          tun_ctx, worker definitions
 sock/impl.c      Kernel UDP socket (bind, udp_tunnel xmit)
 sock/impl.h
-crypt/impl.c     Encrypt/decrypt (RC4 stream cipher)
+crypt/impl.c     Encrypt/decrypt
 crypt/impl.h
-crypt/types.h    crypt_ctx (prga keystream buffer + length + rskey)
+crypt/types.h    crypt_ctx
 ips/impl.c       IPS rhashtable (add/get/close, RCU lookup)
 ips/impl.h
 ips/types.h      ips_entry, ips_storage types
@@ -130,13 +128,9 @@ ips/types.h      ips_entry, ips_storage types
 
 | Constant    | Value | Description                                          |
 |-------------|-------|------------------------------------------------------|
-| `MTU`       | 1468  | Device MTU (bytes). 1472 - 4 (rs seed) = 1468        |
+| `MTU`       | 1464  | Device MTU (bytes). 1472 - 8 (crypt overhead) = 1464 |
 | `RING_SIZE` | 4096  | TX/RX ptr_ring depth (sk_buffs)                      |
 | `BATCH`     | 32    | TX/RX consume batch size                             |
-
-## WIP
-
-- AES-128-GCM encryption (replace RC4 cipher)
 
 ## License
 
