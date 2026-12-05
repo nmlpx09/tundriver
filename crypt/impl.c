@@ -9,19 +9,27 @@
 #include <linux/string.h>
 #include <linux/skbuff.h>
 #include <linux/unaligned.h>
-#include <crypto/sha2.h>
+#include <crypto/hash.h>
 
 #include "impl.h"
 
-static u64 hash64(const u8* data, size_t len)
+static int hmac_sha256(struct crypt_ctx* ctx, const u8* data, size_t datalen, u8* out)
 {
-    u8 digest[SHA256_DIGEST_SIZE];
-    u64 r;
+    SHASH_DESC_ON_STACK(desc, READ_ONCE(ctx->tfm));
 
-    sha256(data, len, digest);
-    memcpy(&r, digest, sizeof(r));
-    memzero_explicit(digest, sizeof(digest));
-    return r;
+    desc->tfm = READ_ONCE(ctx->tfm);
+
+    int err = crypto_shash_init(desc);
+    if (unlikely(err)) {
+        return err;
+    }
+
+    err = crypto_shash_update(desc, data, datalen);
+    if (unlikely(err)) {
+        return err;
+    }
+
+    return crypto_shash_final(desc, out);
 }
 
 static inline void swap_u8(u8* a, u8* b)
@@ -31,7 +39,7 @@ static inline void swap_u8(u8* a, u8* b)
     *b = tmp;
 }
 
-static void gen_prga(u8* prga, size_t lprga, u64 iv) {
+static void gen_prga(u8* prga, size_t lprga, u8* key, size_t lkey) {
     u8 i = 0, j = 0;
     u8 s[256];
 
@@ -39,11 +47,8 @@ static void gen_prga(u8* prga, size_t lprga, u64 iv) {
         s[i] = i;
     } while (++i);
 
-    size_t liv = sizeof(iv);
-    const u8* iv8 = (const u8*)&iv;
-
     do {
-        j += s[i] + iv8[i % liv];
+        j += s[i] + key[i % lkey];
         swap_u8(&s[i], &s[j]);
     } while (++i);
 
@@ -66,10 +71,14 @@ static void gen_prga(u8* prga, size_t lprga, u64 iv) {
     }
 }
 
-static int crypt(struct sk_buff* skb, u64 iv)
+static int crypt(struct sk_buff* skb, u8* key, size_t lkey)
 {
     u8* data = skb->data;
     const size_t len = skb_headlen(skb);
+
+    if (unlikely(len == 0)) {
+        return -EINVAL;
+    }
 
     u8* prga = kmalloc(len, GFP_KERNEL);
 
@@ -77,7 +86,7 @@ static int crypt(struct sk_buff* skb, u64 iv)
         return -ENOMEM;
     }
 
-    gen_prga(prga, len, iv);
+    gen_prga(prga, len, key, lkey);
 
     for (size_t i = 0; i < len; ++i) {
         data[i] ^= prga[i];
@@ -86,7 +95,6 @@ static int crypt(struct sk_buff* skb, u64 iv)
     kfree_sensitive(prga);
 
     return 0;
-
 }
 
 int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
@@ -95,14 +103,22 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    const u64 iv = get_random_u64();
-    const int res = crypt(skb, iv);
+    const u64 salt = get_random_u64();
 
-    if (unlikely(res < 0)) {
+    u8 key[32];
+    int res = hmac_sha256(ctx, (u8*)&salt, sizeof(salt), key);
+
+    if (unlikely(res)) {
         return res;
     }
 
-    put_unaligned_be64(iv ^ ctx->rskey, skb_push(skb, sizeof(__be64)));
+    res = crypt(skb, key, sizeof(key));
+
+    if (unlikely(res)) {
+        return res;
+    }
+
+    put_unaligned_be64(salt, skb_push(skb, sizeof(__be64)));
     return 0;
 }
 
@@ -116,12 +132,20 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    u64 iv = get_unaligned_be64(skb->data) ^ ctx->rskey;
+    u64 salt = get_unaligned_be64(skb->data);
+
+    u8 key[32];
+    int res = hmac_sha256(ctx, (u8*)&salt, sizeof(salt), key);
+
+    if (unlikely(res)) {
+        return res;
+    }
+
     skb_pull(skb, sizeof(__be64));
 
-    const int res = crypt(skb, iv);
+    res = crypt(skb, key, sizeof(key));
 
-    if (unlikely(res < 0)) {
+    if (unlikely(res)) {
         return res;
     }
 
@@ -130,25 +154,47 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 
 struct crypt_ctx* crypt_init(const char* key)
 {
+    struct crypt_ctx* ctx;
+    struct crypto_shash* tfm;
+    int err;
+
     if (!key || !*key) {
         return ERR_PTR(-EINVAL);
     }
 
-    struct crypt_ctx* ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx) {
         return ERR_PTR(-ENOMEM);
     }
 
-    ctx->rskey = hash64((const u8*)key, strlen(key));
+    tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
+    if (IS_ERR(tfm)) {
+        err = PTR_ERR(tfm);
+        goto err_ctx;
+    }
 
+    err = crypto_shash_setkey(tfm, (const u8*)key, strlen(key));
+    if (err) {
+        goto err_tfm;
+    }
+
+    WRITE_ONCE(ctx->tfm, tfm);
     return ctx;
+
+err_tfm:
+    crypto_free_shash(tfm);
+err_ctx:
+    kfree(ctx);
+    return ERR_PTR(err);
 }
 
 void crypt_close(struct crypt_ctx* ctx)
 {
     if (ctx) {
-        ctx->rskey = 0;
+        if (ctx->tfm) {
+            crypto_free_shash(ctx->tfm);
+            WRITE_ONCE(ctx->tfm, NULL);
+        }
         kfree(ctx);
     }
 }

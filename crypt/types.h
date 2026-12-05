@@ -4,8 +4,10 @@
 
 #include <linux/types.h>
 
+struct crypto_shash;
+
 struct crypt_ctx {
-    u64 rskey;
+    struct crypto_shash* tfm;
 };
 
 #endif
