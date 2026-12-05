@@ -8,28 +8,32 @@
 #include <linux/random.h>
 #include <linux/string.h>
 #include <linux/skbuff.h>
-#include <linux/unaligned.h>
 #include <crypto/hash.h>
 
 #include "impl.h"
 
 static int hmac_sha256(struct crypt_ctx* ctx, const u8* data, size_t datalen, u8* out)
 {
-    SHASH_DESC_ON_STACK(desc, READ_ONCE(ctx->tfm));
+    struct crypto_shash* tfm = READ_ONCE(ctx->tfm);
+    SHASH_DESC_ON_STACK(desc, tfm);
 
-    desc->tfm = READ_ONCE(ctx->tfm);
+    desc->tfm = tfm;
 
     int err = crypto_shash_init(desc);
     if (unlikely(err)) {
-        return err;
+        goto out;
     }
 
     err = crypto_shash_update(desc, data, datalen);
     if (unlikely(err)) {
-        return err;
+        goto out;
     }
 
-    return crypto_shash_final(desc, out);
+    err = crypto_shash_final(desc, out);
+
+out:
+    shash_desc_zero(desc);
+    return err;
 }
 
 static inline void swap_u8(u8* a, u8* b)
@@ -69,6 +73,8 @@ static void gen_prga(u8* prga, size_t lprga, u8* key, size_t lkey) {
         swap_u8(&s[i], &s[j]);
         prga[k] = s[(s[i] + s[j]) & 0xFF];
     }
+
+    memzero_explicit(s, sizeof(s));
 }
 
 static int crypt(struct sk_buff* skb, u8* key, size_t lkey)
@@ -103,23 +109,27 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    const u64 salt = get_random_u64();
+    u8 salt[CRYPT_SALT_LEN];
+    get_random_bytes(salt, sizeof(salt));
 
     u8 key[32];
-    int res = hmac_sha256(ctx, (u8*)&salt, sizeof(salt), key);
+    int res = hmac_sha256(ctx, salt, sizeof(salt), key);
 
     if (unlikely(res)) {
-        return res;
+        goto out;
     }
 
     res = crypt(skb, key, sizeof(key));
 
     if (unlikely(res)) {
-        return res;
+        goto out;
     }
 
-    put_unaligned_be64(salt, skb_push(skb, sizeof(__be64)));
-    return 0;
+    memcpy(skb_push(skb, CRYPT_SALT_LEN), salt, CRYPT_SALT_LEN);
+
+out:
+    memzero_explicit(key, sizeof(key));
+    return res;
 }
 
 int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
@@ -128,28 +138,27 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    if (unlikely(skb->len < sizeof(__be64))) {
+    if (unlikely(skb->len < CRYPT_SALT_LEN)) {
         return -EINVAL;
     }
 
-    u64 salt = get_unaligned_be64(skb->data);
+    u8 salt[CRYPT_SALT_LEN];
+    memcpy(salt, skb->data, CRYPT_SALT_LEN);
 
     u8 key[32];
-    int res = hmac_sha256(ctx, (u8*)&salt, sizeof(salt), key);
+    int res = hmac_sha256(ctx, salt, sizeof(salt), key);
 
     if (unlikely(res)) {
-        return res;
+        goto out;
     }
 
-    skb_pull(skb, sizeof(__be64));
+    skb_pull(skb, CRYPT_SALT_LEN);
 
     res = crypt(skb, key, sizeof(key));
 
-    if (unlikely(res)) {
-        return res;
-    }
-
-    return 0;
+out:
+    memzero_explicit(key, sizeof(key));
+    return res;
 }
 
 struct crypt_ctx* crypt_init(const char* key)

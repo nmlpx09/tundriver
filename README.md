@@ -128,7 +128,7 @@ ips/types.h      ips_entry, ips_storage types
 
 | Constant    | Value | Description                                          |
 |-------------|-------|------------------------------------------------------|
-| `MTU`       | 1464  | Device MTU (bytes). 1472 - 8 (crypt overhead) = 1464 |
+| `MTU`       | 1456  | Device MTU (bytes). 1472 - 16 (crypt overhead) = 1456 |
 | `RING_SIZE` | 4096  | TX/RX ptr_ring depth (sk_buffs)                      |
 | `BATCH`     | 32    | TX/RX consume batch size                             |
 
