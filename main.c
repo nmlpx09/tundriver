@@ -291,6 +291,7 @@ static int dopen(struct net_device* dev)
 {
     netif_carrier_on(dev);
     netif_start_queue(dev);
+    WRITE_ONCE(dev->operstate, IF_OPER_UP);
     pr_info("tnet: device opened\n");
     return 0;
 }
