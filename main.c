@@ -25,12 +25,8 @@
 #include <ips/impl.h>
 #include <sock/impl.h>
 
+#include "constants.h"
 #include "types.h"
-
-#define DEV_NAME "tnet%d"
-#define MTU 1456
-#define RING_SIZE 4096
-#define BATCH 32
 
 static char* dest_ip = "0.0.0.0";
 static int dest_port = 1;

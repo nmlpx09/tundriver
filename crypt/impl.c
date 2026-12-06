@@ -8,8 +8,10 @@
 #include <linux/random.h>
 #include <linux/string.h>
 #include <linux/skbuff.h>
+#include <linux/percpu.h>
 #include <crypto/hash.h>
 
+#include "constants.h"
 #include "impl.h"
 
 static int hmac_sha256(struct crypt_ctx* ctx, const u8* data, size_t datalen, u8* out)
@@ -77,35 +79,26 @@ static void gen_prga(u8* prga, size_t lprga, u8* key, size_t lkey) {
     memzero_explicit(s, sizeof(s));
 }
 
-static int crypt(struct sk_buff* skb, u8* key, size_t lkey)
+static int crypt(u8* data, size_t ldata, u8* key, size_t lkey, u8* prga)
 {
-    u8* data = skb->data;
-    const size_t len = skb_headlen(skb);
-
-    if (unlikely(len == 0)) {
+    if (unlikely(ldata == 0 || ldata > MTU)) {
         return -EINVAL;
     }
 
-    u8* prga = kmalloc(len, GFP_KERNEL);
+    gen_prga(prga, ldata, key, lkey);
 
-    if (unlikely(!prga)) {
-        return -ENOMEM;
-    }
-
-    gen_prga(prga, len, key, lkey);
-
-    for (size_t i = 0; i < len; ++i) {
+    for (size_t i = 0; i < ldata; ++i) {
         data[i] ^= prga[i];
     }
 
-    kfree_sensitive(prga);
+    memzero_explicit(prga, ldata);
 
     return 0;
 }
 
 int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
-    if (unlikely(!skb || !ctx)) {
+    if (unlikely(!skb || !ctx || !ctx->encrypt_prga)) {
         return -EINVAL;
     }
 
@@ -119,7 +112,14 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         goto out;
     }
 
-    res = crypt(skb, key, sizeof(key));
+    u8* data = skb->data;
+    const size_t ldata = skb_headlen(skb);
+
+    u8* prga = get_cpu_ptr(ctx->encrypt_prga);
+
+    res = crypt(data, ldata, key, sizeof(key), prga);
+
+    put_cpu_ptr(ctx->encrypt_prga);
 
     if (unlikely(res)) {
         goto out;
@@ -134,7 +134,7 @@ out:
 
 int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
-    if (unlikely(!skb || !ctx)) {
+    if (unlikely(!skb || !ctx || !ctx->decrypt_prga)) {
         return -EINVAL;
     }
 
@@ -154,7 +154,18 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 
     skb_pull(skb, CRYPT_SALT_LEN);
 
-    res = crypt(skb, key, sizeof(key));
+    u8* data = skb->data;
+    const size_t ldata = skb_headlen(skb);
+
+    u8* prga = get_cpu_ptr(ctx->decrypt_prga);
+
+    res = crypt(data, ldata, key, sizeof(key), prga);
+
+    put_cpu_ptr(ctx->decrypt_prga);
+
+    if (unlikely(res)) {
+        goto out;
+    }
 
 out:
     memzero_explicit(key, sizeof(key));
@@ -187,9 +198,23 @@ struct crypt_ctx* crypt_init(const char* key)
         goto err_tfm;
     }
 
+    ctx->encrypt_prga = __alloc_percpu(MTU, 1);
+    if (!ctx->encrypt_prga) {
+        err = -ENOMEM;
+        goto err_tfm;
+    }
+
+    ctx->decrypt_prga = __alloc_percpu(MTU, 1);
+    if (!ctx->decrypt_prga) {
+        err = -ENOMEM;
+        goto err_alloc;
+    }
+
     WRITE_ONCE(ctx->tfm, tfm);
     return ctx;
 
+err_alloc:
+    free_percpu(ctx->encrypt_prga);
 err_tfm:
     crypto_free_shash(tfm);
 err_ctx:
@@ -200,6 +225,14 @@ err_ctx:
 void crypt_close(struct crypt_ctx* ctx)
 {
     if (ctx) {
+        if (ctx->encrypt_prga) {
+            free_percpu(ctx->encrypt_prga);
+            WRITE_ONCE(ctx->encrypt_prga, NULL);
+        }
+        if (ctx->decrypt_prga) {
+            free_percpu(ctx->decrypt_prga);
+            WRITE_ONCE(ctx->decrypt_prga, NULL);
+        }
         if (ctx->tfm) {
             crypto_free_shash(ctx->tfm);
             WRITE_ONCE(ctx->tfm, NULL);

@@ -13,8 +13,6 @@
 
 #include "types.h"
 
-#define CRYPT_SALT_LEN 16
-
 struct crypt_ctx* crypt_init(const char* key);
 
 void crypt_close(struct crypt_ctx* ctx);
