@@ -9,6 +9,7 @@
 #include <linux/string.h>
 #include <linux/skbuff.h>
 #include <linux/percpu.h>
+#include <crypto/algapi.h>
 #include <crypto/hash.h>
 
 #include "constants.h"
@@ -21,19 +22,8 @@ static int hmac_sha256(struct crypt_ctx* ctx, const u8* data, size_t datalen, u8
 
     desc->tfm = tfm;
 
-    int err = crypto_shash_init(desc);
-    if (unlikely(err)) {
-        goto out;
-    }
+    int err = crypto_shash_digest(desc, data, datalen, out);
 
-    err = crypto_shash_update(desc, data, datalen);
-    if (unlikely(err)) {
-        goto out;
-    }
-
-    err = crypto_shash_final(desc, out);
-
-out:
     shash_desc_zero(desc);
     return err;
 }
@@ -98,16 +88,23 @@ static int crypt(u8* data, size_t ldata, u8* key, size_t lkey, u8* prga)
 
 int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
+    u8 salt[CRYPT_SALT_LEN];
+    u8 key[32];
+    u8 tag[32];
+    int res;
+
     if (unlikely(!skb || !ctx || !ctx->encrypt_prga)) {
         return -EINVAL;
     }
 
-    u8 salt[CRYPT_SALT_LEN];
+    res = skb_cow_head(skb, CRYPT_SALT_LEN + CRYPT_TAG_LEN);
+    if (unlikely(res)) {
+        return res;
+    }
+
     get_random_bytes(salt, sizeof(salt));
 
-    u8 key[32];
-    int res = hmac_sha256(ctx, salt, sizeof(salt), key);
-
+    res = hmac_sha256(ctx, salt, sizeof(salt), key);
     if (unlikely(res)) {
         goto out;
     }
@@ -127,48 +124,64 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 
     memcpy(skb_push(skb, CRYPT_SALT_LEN), salt, CRYPT_SALT_LEN);
 
+    res = hmac_sha256(ctx, skb->data, skb->len, tag);
+    if (unlikely(res)) {
+        goto out;
+    }
+
+    memcpy(skb_push(skb, CRYPT_TAG_LEN), tag, CRYPT_TAG_LEN);
+
 out:
     memzero_explicit(key, sizeof(key));
+    memzero_explicit(tag, sizeof(tag));
     return res;
 }
 
 int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
+    u8 salt[CRYPT_SALT_LEN];
+    u8 key[32];
+    u8 tag[32];
+    int res;
+
     if (unlikely(!skb || !ctx || !ctx->decrypt_prga)) {
         return -EINVAL;
     }
 
-    if (unlikely(skb->len < CRYPT_SALT_LEN)) {
+    if (unlikely(skb->len < CRYPT_SALT_LEN + CRYPT_TAG_LEN)) {
         return -EINVAL;
     }
 
-    u8 salt[CRYPT_SALT_LEN];
+    res = hmac_sha256(ctx, skb->data + CRYPT_TAG_LEN, skb->len - CRYPT_TAG_LEN, tag);
+    if (unlikely(res)) {
+        goto out;
+    }
+
+    if (unlikely(crypto_memneq(tag, skb->data, CRYPT_TAG_LEN))) {
+        res = -EBADMSG;
+        goto out;
+    }
+
+    skb_pull(skb, CRYPT_TAG_LEN);
+
     memcpy(salt, skb->data, CRYPT_SALT_LEN);
 
-    u8 key[32];
-    int res = hmac_sha256(ctx, salt, sizeof(salt), key);
-
+    res = hmac_sha256(ctx, salt, sizeof(salt), key);
     if (unlikely(res)) {
         goto out;
     }
 
     skb_pull(skb, CRYPT_SALT_LEN);
 
-    u8* data = skb->data;
-    const size_t ldata = skb_headlen(skb);
-
     u8* prga = get_cpu_ptr(ctx->decrypt_prga);
 
-    res = crypt(data, ldata, key, sizeof(key), prga);
+    res = crypt(skb->data, skb_headlen(skb), key, sizeof(key), prga);
 
     put_cpu_ptr(ctx->decrypt_prga);
 
-    if (unlikely(res)) {
-        goto out;
-    }
-
 out:
     memzero_explicit(key, sizeof(key));
+    memzero_explicit(tag, sizeof(tag));
     return res;
 }
 
