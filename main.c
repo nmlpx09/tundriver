@@ -39,7 +39,7 @@ module_param(dest_port, int, 0444);
 MODULE_PARM_DESC(dest_port, "Destination UDP port");
 module_param(src_port, int, 0444);
 MODULE_PARM_DESC(src_port, "Source UDP port");
-module_param(key, charp, 0444);
+module_param(key, charp, 0);
 MODULE_PARM_DESC(key, "encryption key");
 
 static struct net_device* tdev;
