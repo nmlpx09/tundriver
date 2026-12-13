@@ -33,11 +33,11 @@ static int dest_port = 1;
 static int src_port = 0;
 static char* key = "";
 
-module_param(dest_ip, charp, 0444);
+module_param(dest_ip, charp, 0);
 MODULE_PARM_DESC(dest_ip, "Destination IP address");
-module_param(dest_port, int, 0444);
+module_param(dest_port, int, 0);
 MODULE_PARM_DESC(dest_port, "Destination UDP port");
-module_param(src_port, int, 0444);
+module_param(src_port, int, 0);
 MODULE_PARM_DESC(src_port, "Source UDP port");
 module_param(key, charp, 0);
 MODULE_PARM_DESC(key, "encryption key");
