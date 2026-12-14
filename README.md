@@ -70,14 +70,16 @@ make server && sudo make install_module && sudo make install_server
 
 | Parameter   | Type   | Permissions | Description             |
 |-------------|--------|-------------|-------------------------|
-| `dest_ip`   | charp  | 0444        | Destination IP address  |
-| `dest_port` | int    | 0444        | Destination UDP port    |
-| `src_port`  | int    | 0444        | Source UDP port         |
-| `key`       | charp  | 0444        | Encryption key          |
+| `dest_ip`   | charp  | 0           | Destination IP address  |
+| `dest_port` | int    | 0           | Destination UDP port    |
+| `src_port`  | int    | 0           | Source UDP port         |
+| `key`       | charp  | 0           | Encryption key          |
+
+> **Note:** put the `key` in `/etc/modprobe.d/tnet.conf`
 
 ## Usage
 
-After `make install_module` + `make install_client` / `make install_server`:
+After `make install_module` + `make install_modprobe` + `make install_client` / `make install_server`:
 
 ### Client
 
@@ -110,6 +112,7 @@ systemctl enable tunnel    # autostart on boot
 Makefile         Build, install/uninstall targets
 client.sh        Client setup script (installed as /usr/bin/tun)
 server.sh        Server setup script (installed as /usr/bin/tun)
+tnet.conf        modprobe config template (installed as /etc/modprobe.d/tnet.conf)
 tunnel.service   systemd unit for the server
 rules.v4         iptables rules for the server (filter + nat tables)
 main.c           Module init/exit, netdevice ops, encap_rcv, async TX/RX (ptr_ring + workqueue)

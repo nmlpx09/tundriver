@@ -7,7 +7,6 @@ TUN_IP=10.0.3.1
 
 OUT_DEVICE=$(ip -o route get 1.1.1.1 | awk '{for(i=1; i<=NF; i++) if($i=="dev") print $(i+1)}')
 SRC_PORT=69
-KEY=
 
 MODULE=tnet
 
@@ -44,7 +43,6 @@ check_vars() {
     [ -z "$OUT_DEVICE" ] && empty_vars="$empty_vars OUT_DEVICE"
     [ -z "$SRC_PORT" ]   && empty_vars="$empty_vars SRC_PORT"
     [ -z "$MODULE" ]     && empty_vars="$empty_vars MODULE"
-    [ -z "$KEY" ]        && empty_vars="$empty_vars KEY"
 
     if [ -n "$empty_vars" ]; then
         echo "empty vars:$empty_vars"
@@ -62,7 +60,7 @@ case "${1:-}" in
             exit 1
         fi
 
-        modprobe "$MODULE" src_port="$SRC_PORT" key="$KEY"
+        modprobe "$MODULE" src_port="$SRC_PORT"
 
         if ! add_rules; then
             echo "unsuccess add_rules" >&2

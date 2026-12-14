@@ -32,13 +32,18 @@ install_server:
 install_service:
 	install -D -m 0644 tunnel.service $(DESTDIR)/etc/systemd/system/tunnel.service
 
+install_modprobe:
+	install -d -m 0755 $(DESTDIR)/etc/modprobe.d
+	install -D -m 0600 tnet.conf $(DESTDIR)/etc/modprobe.d/tnet.conf
+
 uninstall:
 	rm -f $(DESTDIR)/usr/bin/tun
 	rm -f $(DESTDIR)/etc/systemd/system/tunnel.service
+	rm -f $(DESTDIR)/etc/modprobe.d/tnet.conf
 	rm -f $(DESTDIR)/lib/modules/$(KVER)/extra/tnet.ko
 	depmod -a $(KVER)
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 
-.PHONY: client server install_client install_server install_service install_module uninstall clean
+.PHONY: client server install_client install_server install_service install_modprobe install_module uninstall clean

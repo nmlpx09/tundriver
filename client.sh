@@ -4,7 +4,6 @@ set -eu
 
 DEST_IP=
 DEST_PORT=69
-KEY=
 
 TUN_DEVICE=tnet0
 TUN_IP=10.0.3.2
@@ -44,7 +43,6 @@ check_vars() {
     [ -z "$TUN_DEVICE" ] && empty_vars="$empty_vars TUN_DEVICE"
     [ -z "$TUN_IP" ]     && empty_vars="$empty_vars TUN_IP"
     [ -z "$MODULE" ]     && empty_vars="$empty_vars MODULE"
-    [ -z "$KEY" ]        && empty_vars="$empty_vars KEY"
 
     if [ -n "$empty_vars" ]; then
         echo "empty vars:$empty_vars"
@@ -62,7 +60,7 @@ case "${1:-}" in
             exit 1
         fi
 
-        modprobe "$MODULE" dest_ip="$DEST_IP" dest_port="$DEST_PORT" key="$KEY"
+        modprobe "$MODULE" dest_ip="$DEST_IP" dest_port="$DEST_PORT"
 
         if ! add_rules; then
             echo "unsuccess add_rules" >&2
