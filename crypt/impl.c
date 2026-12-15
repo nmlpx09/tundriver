@@ -11,6 +11,7 @@
 #include <linux/percpu.h>
 #include <crypto/algapi.h>
 #include <crypto/hash.h>
+#include <crypto/utils.h>
 
 #include "constants.h"
 #include "impl.h"
@@ -51,7 +52,7 @@ static void gen_prga(u8* prga, size_t lprga, u8* key, size_t lkey) {
     i = 0;
     j = 0;
 
-    for (size_t k = 0; k < 3072; k++) {
+    for (size_t k = 0; k < 768; k++) {
         i = i + 1;
         j = j + s[i];
 
@@ -77,9 +78,7 @@ static int crypt(u8* data, size_t ldata, u8* key, size_t lkey, u8* prga)
 
     gen_prga(prga, ldata, key, lkey);
 
-    for (size_t i = 0; i < ldata; ++i) {
-        data[i] ^= prga[i];
-    }
+    crypto_xor(data, prga, ldata);
 
     memzero_explicit(prga, ldata);
 
