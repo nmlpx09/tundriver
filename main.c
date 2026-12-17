@@ -17,8 +17,6 @@
 #include <linux/udp.h>
 #include <linux/workqueue.h>
 #include <net/dst_cache.h>
-#include <net/sock.h>
-#include <net/udp.h>
 #include <net/udp_tunnel.h>
 
 #include <crypt/impl.h>
