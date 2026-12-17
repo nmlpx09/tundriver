@@ -118,7 +118,7 @@ static void tx(struct work_struct* work)
             struct dst_cache* dc = &tun->dc;
         #endif
 
-            skb->mark = 0;
+            skb->mark = FWMARK;
             skb->priority = 0;
             skb->encapsulation = 0;
 

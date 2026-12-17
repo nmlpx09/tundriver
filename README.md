@@ -44,8 +44,9 @@ Requires kernel headers installed (`/lib/modules/$(uname -r)/build`). **Requires
 | `make install_module`  | Install built `tnet.ko` to `/lib/modules/$(uname -r)/extra/` + `depmod` (build first) |
 | `make install_client`  | Install `client.sh` as `/usr/bin/tun` |
 | `make install_server`  | Install `server.sh` as `/usr/bin/tun` |
+| `make install_modprobe`| Install `tnet.conf` as `/etc/modprobe.d/tnet.conf` (mode 0600) |
 | `make install_service` | Install `tunnel.service` as a systemd unit |
-| `make uninstall`       | Remove `/usr/bin/tun`, systemd unit and the module from `/lib/modules`, run `depmod` |
+| `make uninstall`       | Remove `/usr/bin/tun`, systemd unit, modprobe config and the module from `/lib/modules`, run `depmod` |
 | `make clean`           | Remove build artifacts |
 
 ### Variables
@@ -61,25 +62,84 @@ Build as user, `sudo` only for the copy step (avoids root-owned build artifacts)
 
 ```bash
 # client
-make client && sudo make install_module && sudo make install_client
+make client && sudo make install_module && sudo make install_modprobe && sudo make install_client
 # server
-make server && sudo make install_module && sudo make install_server
+make server && sudo make install_module && sudo make install_modprobe && sudo make install_server
 ```
 
 ## Module Parameters
 
 | Parameter   | Type   | Permissions | Description             |
 |-------------|--------|-------------|-------------------------|
-| `dest_ip`   | charp  | 0           | Destination IP address  |
-| `dest_port` | int    | 0           | Destination UDP port    |
-| `src_port`  | int    | 0           | Source UDP port         |
+| `dest_ip`   | charp  | 0           | Destination IP (client) |
+| `dest_port` | int    | 0           | Destination UDP port (client) |
+| `src_port`  | int    | 0           | Source UDP port (server) |
 | `key`       | charp  | 0           | Encryption key          |
 
-> **Note:** put the `key` in `/etc/modprobe.d/tnet.conf`
+**Client** uses `dest_ip`, `dest_port`, `key`. **Server** uses `src_port`, `key`
+(`dest_ip`/`dest_port` are unused on the server).
+
+The `key` is read from `/etc/modprobe.d/tnet.conf` (not the command line) — see
+[Key management](#key-management). Other params are passed on the `modprobe`
+command line by the setup script.
+
+## Key management
+
+The encryption key lives in `/etc/tnet/key` (plain-text, `chmod 0600`,
+`root:root`). The setup script regenerates `/etc/modprobe.d/tnet.conf`
+(`options tnet key=<value>`, also `0600`) from it on every connect, so the key
+is delivered through modprobe config rather than the command line — it never
+appears in `ps`, `/proc/cmdline`, or the systemd journal.
+
+```bash
+# one-time setup on each host:
+echo -n 'mysecretkey' | sudo tee /etc/tnet/key >/dev/null
+sudo chmod 600 /etc/tnet/key
+sudo chown root:root /etc/tnet/key
+```
+
+Rotate by overwriting `/etc/tnet/key`; the next `tun c` rewrites the modprobe
+config. Reload the module to pick up the new key (`tun d` then `tun c`).
+
+## Routing (client)
+
+The client uses fwmark + a separate routing table to avoid the routing loop
+(tunnel's own UDP packets must egress the physical NIC, not the tunnel):
+
+- **`FWMARK 0x6e74`** — set on the kernel UDP socket (`sk->sk_mark`) and on
+  each TX skb (`skb->mark`), so route lookup and netfilter/reroute both see it
+- **Table `51821`** — contains `default dev tnet0` (all tunnel traffic)
+- **`ip rule not fwmark 0x6e74 table 51821 priority 200`** — unmarked traffic
+  → tunnel; marked traffic (tunnel's own UDP) → main table → physical NIC
+- **LAN exclusion** — directly-connected subnets are auto-detected via
+  `ip -o route show scope link` and excluded with
+  `ip rule to <subnet> table main priority 100` (evaluated before the fwmark
+  rule), so local network traffic bypasses the tunnel
+
+```
+ip rule (client):
+  priority 100:  to 192.168.1.0/24  lookup main     ← LAN bypass
+  priority 200:  not fwmark 0x6e74  lookup 51821    ← tunnel for internet
+  (default fallthrough to main table for marked traffic)
+```
+
+No `dest_ip` route exception is needed — the fwmark handles de-looping. The
+client script auto-detects LAN subnets at connect time, adapting to any
+network (home `192.168.x.x`, corp `10.x.x.x`, etc.).
+
+## Routing (server)
+
+The server uses standard NAT masquerade — no fwmark or separate table needed:
+
+- `sysctl net.ipv4.ip_forward=1`
+- `iptables -t nat -A POSTROUTING -s 10.0.3.0/24 -o <out_device> -j MASQUERADE`
+
+`<out_device>` is auto-detected as the interface used to reach `1.1.1.1`.
 
 ## Usage
 
-After `make install_module` + `make install_modprobe` + `make install_client` / `make install_server`:
+After `make install_module` + `make install_modprobe` + `make install_client` /
+`make install_server` + [key setup](#key-management):
 
 ### Client
 
@@ -129,11 +189,13 @@ ips/types.h      ips_entry, ips_storage types
 
 ## Configuration
 
-| Constant    | Value | Description                                                                      |
-|-------------|-------|----------------------------------------------------------------------------------|
-| `MTU`       | 1440  | Device MTU (bytes). 1472 - 16 (salt) - 16 (HMAC tag) = 1440                       |
-| `RING_SIZE` | 4096  | TX/RX ptr_ring depth (sk_buffs)                                                  |
-| `BATCH`     | 32    | TX/RX consume batch size                                                         |
+| Constant    | Value   | Description                                                                      |
+|-------------|---------|----------------------------------------------------------------------------------|
+| `MTU`       | 1440    | Device MTU (bytes). 1472 - 16 (salt) - 16 (HMAC tag) = 1440                       |
+| `RING_SIZE` | 4096    | TX/RX ptr_ring depth (sk_buffs)                                                  |
+| `BATCH`     | 32      | TX/RX consume batch size                                                         |
+| `FWMARK`    | 0x6e74  | fwmark on the tunnel socket/skb (client routing de-loop)                         |
+| `TUN_TABLE` | 51821   | Routing table for tunnel traffic (client)                                         |
 
 ## License
 

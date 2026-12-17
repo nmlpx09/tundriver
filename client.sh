@@ -2,13 +2,17 @@
 
 set -eu
 
-DEST_IP=
-DEST_PORT=69
-
 TUN_DEVICE=tnet0
 TUN_IP=10.0.3.2
 
 MODULE=tnet
+
+TUN_TABLE=51821
+TUN_FWMARK=0x6e74
+
+get_lan_subnets() {
+    ip -o route show scope link | awk -v tundev="$TUN_DEVICE" '$3 != "lo" && $3 != tundev {print $1}'
+}
 
 check_sudo() {
     if [ "$(id -u)" -ne 0 ]; then
@@ -24,25 +28,30 @@ add_rules() {
     ip address add "$TUN_IP"/24 dev "$TUN_DEVICE" || return 1
     ip link set "$TUN_DEVICE" up || return 1
 
-    ip route add "$DEST_IP" via "$(ip route show default | awk '{print $3; exit}')" || return 1
-    ip route add 128.0.0.0/1 dev "$TUN_DEVICE" || return 1
-    ip route add 0.0.0.0/1 dev "$TUN_DEVICE" || return 1
+    for subnet in $(get_lan_subnets); do
+        ip rule add to "$subnet" table main priority 100 || :
+    done
+
+    ip route add default dev "$TUN_DEVICE" table "$TUN_TABLE" || return 1
+    ip rule add not fwmark "$TUN_FWMARK" table "$TUN_TABLE" priority 200 || return 1
 }
 
 remove_rules() {
-    ip route del 128.0.0.0/1 dev "$TUN_DEVICE" || :
-    ip route del 0.0.0.0/1 dev "$TUN_DEVICE" || :
-    ip route del "$DEST_IP" || :
+    ip rule del not fwmark "$TUN_FWMARK" table "$TUN_TABLE" priority 200 || :
+    ip route del default dev "$TUN_DEVICE" table "$TUN_TABLE" || :
+    for subnet in $(get_lan_subnets); do
+        ip rule del to "$subnet" table main priority 100 || :
+    done
 }
 
 check_vars() {
     empty_vars=""
 
-    [ -z "$DEST_IP" ]    && empty_vars="$empty_vars DEST_IP"
-    [ -z "$DEST_PORT" ]  && empty_vars="$empty_vars DEST_PORT"
     [ -z "$TUN_DEVICE" ] && empty_vars="$empty_vars TUN_DEVICE"
     [ -z "$TUN_IP" ]     && empty_vars="$empty_vars TUN_IP"
     [ -z "$MODULE" ]     && empty_vars="$empty_vars MODULE"
+    [ -z "$TUN_TABLE" ]  && empty_vars="$empty_vars TUN_TABLE"
+    [ -z "$TUN_FWMARK" ] && empty_vars="$empty_vars TUN_FWMARK"
 
     if [ -n "$empty_vars" ]; then
         echo "empty vars:$empty_vars"
@@ -60,7 +69,7 @@ case "${1:-}" in
             exit 1
         fi
 
-        modprobe "$MODULE" dest_ip="$DEST_IP" dest_port="$DEST_PORT"
+        modprobe "$MODULE"
 
         if ! add_rules; then
             echo "unsuccess add_rules" >&2

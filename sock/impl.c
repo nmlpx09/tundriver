@@ -7,6 +7,7 @@
 
 #include <net/udp_tunnel.h>
 
+#include "constants.h"
 #include "impl.h"
 
 struct socket* sock_init(__be16 port)
@@ -22,6 +23,10 @@ struct socket* sock_init(__be16 port)
     if (err) {
         return ERR_PTR(err);
     }
+
+    lock_sock(sock->sk);
+    sock->sk->sk_mark = FWMARK;
+    release_sock(sock->sk);
 
     return sock;
 }
@@ -61,6 +66,7 @@ int sock_send(struct socket* sock, struct sk_buff* skb,
     if (unlikely(!rt)) {
         struct flowi4 fl = {
             .flowi4_proto = IPPROTO_UDP,
+            .flowi4_mark  = sk->sk_mark,
             .daddr = dip,
             .fl4_sport = inet_sk(sk)->inet_sport,
             .fl4_dport = dport,

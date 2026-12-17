@@ -7,5 +7,6 @@
 #define MTU (1472 - CRYPT_SALT_LEN - CRYPT_TAG_LEN)
 #define RING_SIZE 4096
 #define BATCH 32
+#define FWMARK 0x6e74
 
 #endif
