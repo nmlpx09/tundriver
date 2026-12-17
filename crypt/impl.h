@@ -9,7 +9,6 @@
 #define CRYPT_IMPL_H
 
 #include <linux/skbuff.h>
-#include <linux/types.h>
 
 #include "types.h"
 
