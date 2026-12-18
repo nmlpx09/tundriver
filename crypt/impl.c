@@ -1,234 +1,245 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * tnet - encrypt/decrypt
+ * tnet - encrypt/decrypt (AES-128-GCM AEAD)
  *
  * Copyright (c) 2026 nlmpx09 <nmlpx09@duck.com>
  */
 
+#include <linux/crypto.h>
+#include <linux/kmod.h>
 #include <linux/random.h>
-#include <linux/string.h>
+#include <linux/scatterlist.h>
 #include <linux/skbuff.h>
-#include <linux/percpu.h>
-#include <crypto/algapi.h>
+#include <linux/string.h>
+#include <crypto/aead.h>
 #include <crypto/hash.h>
-#include <crypto/utils.h>
 
 #include "constants.h"
 #include "impl.h"
 
-static int hmac_sha256(struct crypt_ctx* ctx, const u8* data, size_t datalen, u8* out)
-{
-    struct crypto_shash* tfm = READ_ONCE(ctx->tfm);
-    SHASH_DESC_ON_STACK(desc, tfm);
-
-    desc->tfm = tfm;
-
-    int err = crypto_shash_digest(desc, data, datalen, out);
-
-    shash_desc_zero(desc);
-    return err;
-}
-
-static inline void swap_u8(u8* a, u8* b)
-{
-    u8 tmp = *a;
-    *a = *b;
-    *b = tmp;
-}
-
-static void gen_prga(u8* prga, size_t lprga, u8* key, size_t lkey) {
-    u8 i = 0, j = 0;
-    u8 s[256];
-
-    do {
-        s[i] = i;
-    } while (++i);
-
-    do {
-        j += s[i] + key[i % lkey];
-        swap_u8(&s[i], &s[j]);
-    } while (++i);
-
-    i = 0;
-    j = 0;
-
-    for (size_t k = 0; k < 768; k++) {
-        i = i + 1;
-        j = j + s[i];
-
-        swap_u8(&s[i], &s[j]);
-    }
-
-    for (size_t k = 0; k < lprga; k++) {
-        i = i + 1;
-        j = j + s[i];
-
-        swap_u8(&s[i], &s[j]);
-        prga[k] = s[(s[i] + s[j]) & 0xFF];
-    }
-
-    memzero_explicit(s, sizeof(s));
-}
-
-static int crypt(u8* data, size_t ldata, u8* key, size_t lkey, u8* prga)
-{
-    if (unlikely(ldata == 0 || ldata > MTU)) {
-        return -EINVAL;
-    }
-
-    gen_prga(prga, ldata, key, lkey);
-
-    crypto_xor(data, prga, ldata);
-
-    memzero_explicit(prga, ldata);
-
-    return 0;
-}
-
 int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
-    u8 salt[CRYPT_SALT_LEN];
-    u8 key[32];
-    u8 tag[32];
+    struct crypto_aead* aead = READ_ONCE(ctx->aead);
+    struct aead_request* req;
+    struct scatterlist sg_src, sg_dst;
+    DECLARE_CRYPTO_WAIT(wait);
+    u8 nonce[CRYPT_NONCE_LEN];
+    u8* src;
+    u8* dst;
     int res;
 
-    if (unlikely(!skb || !ctx || !ctx->encrypt_prga)) {
+    if (unlikely(!skb || !ctx || !aead)) {
         return -EINVAL;
     }
 
-    res = skb_cow_head(skb, CRYPT_SALT_LEN + CRYPT_TAG_LEN);
-    if (unlikely(res)) {
-        return res;
+    const int plen = skb->len;
+
+    /* allocate contiguous buffers (kmalloc guarantees single-page) */
+    src = kmalloc(plen, GFP_ATOMIC);
+    if (unlikely(!src)) {
+        return -ENOMEM;
+    }
+    dst = kmalloc(plen + CRYPT_TAG_LEN, GFP_ATOMIC);
+    if (unlikely(!dst)) {
+        kfree(src);
+        return -ENOMEM;
     }
 
-    get_random_bytes(salt, sizeof(salt));
+    memcpy(src, skb->data, plen);
+    get_random_bytes(nonce, sizeof(nonce));
 
-    res = hmac_sha256(ctx, salt, sizeof(salt), key);
-    if (unlikely(res)) {
-        goto out;
+    req = aead_request_alloc(aead, GFP_ATOMIC);
+    if (unlikely(!req)) {
+        kfree(src);
+        kfree(dst);
+        return -ENOMEM;
     }
 
-    u8* data = skb->data;
-    const size_t ldata = skb_headlen(skb);
+    sg_init_one(&sg_src, src, plen);
+    sg_init_one(&sg_dst, dst, plen + CRYPT_TAG_LEN);
+    aead_request_set_crypt(req, &sg_src, &sg_dst, plen, nonce);
+    aead_request_set_ad(req, 0);
+    aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+                              crypto_req_done, &wait);
 
-    u8* prga = get_cpu_ptr(ctx->encrypt_prga);
+    res = crypto_wait_req(crypto_aead_encrypt(req), &wait);
 
-    res = crypt(data, ldata, key, sizeof(key), prga);
-
-    put_cpu_ptr(ctx->encrypt_prga);
+    aead_request_free(req);
 
     if (unlikely(res)) {
-        goto out;
+        pr_err("tnet: encrypt failed: %d\n", res);
+        goto out_free;
     }
 
-    memcpy(skb_push(skb, CRYPT_SALT_LEN), salt, CRYPT_SALT_LEN);
-
-    res = hmac_sha256(ctx, skb->data, skb->len, tag);
+    /* ensure headroom for nonce, tailroom for tag */
+    res = skb_cow_head(skb, CRYPT_NONCE_LEN);
     if (unlikely(res)) {
-        goto out;
+        goto out_free;
     }
 
-    memcpy(skb_push(skb, CRYPT_TAG_LEN), tag, CRYPT_TAG_LEN);
+    if (unlikely(skb_tailroom(skb) < CRYPT_TAG_LEN)) {
+        res = pskb_expand_head(skb, CRYPT_NONCE_LEN,
+                               CRYPT_TAG_LEN - skb_tailroom(skb), GFP_ATOMIC);
+        if (unlikely(res)) {
+            goto out_free;
+        }
+    }
 
-out:
-    memzero_explicit(key, sizeof(key));
-    memzero_explicit(tag, sizeof(tag));
+    /* copy ciphertext + tag into skb, prepend nonce */
+    skb_put(skb, CRYPT_TAG_LEN);
+    memcpy(skb->data, dst, plen + CRYPT_TAG_LEN);
+    memcpy(skb_push(skb, CRYPT_NONCE_LEN), nonce, CRYPT_NONCE_LEN);
+
+out_free:
+    memzero_explicit(src, plen);
+    memzero_explicit(dst, plen + CRYPT_TAG_LEN);
+    kfree(src);
+    kfree(dst);
     return res;
 }
 
 int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
-    u8 salt[CRYPT_SALT_LEN];
-    u8 key[32];
-    u8 tag[32];
+    struct crypto_aead* aead = READ_ONCE(ctx->aead);
+    struct aead_request* req;
+    struct scatterlist sg_src, sg_dst;
+    DECLARE_CRYPTO_WAIT(wait);
+    u8 nonce[CRYPT_NONCE_LEN];
+    u8* src;
+    u8* dst;
     int res;
 
-    if (unlikely(!skb || !ctx || !ctx->decrypt_prga)) {
+    if (unlikely(!skb || !ctx || !aead)) {
         return -EINVAL;
     }
 
-    if (unlikely(skb->len < CRYPT_SALT_LEN + CRYPT_TAG_LEN)) {
+    if (unlikely(skb->len < CRYPT_NONCE_LEN + CRYPT_TAG_LEN)) {
         return -EINVAL;
     }
 
-    res = hmac_sha256(ctx, skb->data + CRYPT_TAG_LEN, skb->len - CRYPT_TAG_LEN, tag);
+    memcpy(nonce, skb->data, CRYPT_NONCE_LEN);
+    skb_pull(skb, CRYPT_NONCE_LEN);
+
+    const int clen = skb->len - CRYPT_TAG_LEN;
+
+    src = kmalloc(skb->len, GFP_ATOMIC);
+    if (unlikely(!src)) {
+        return -ENOMEM;
+    }
+    dst = kmalloc(clen, GFP_ATOMIC);
+    if (unlikely(!dst)) {
+        kfree(src);
+        return -ENOMEM;
+    }
+
+    memcpy(src, skb->data, skb->len);
+
+    req = aead_request_alloc(aead, GFP_ATOMIC);
+    if (unlikely(!req)) {
+        kfree(src);
+        kfree(dst);
+        return -ENOMEM;
+    }
+
+    sg_init_one(&sg_src, src, skb->len);
+    sg_init_one(&sg_dst, dst, clen);
+    aead_request_set_crypt(req, &sg_src, &sg_dst, clen, nonce);
+    aead_request_set_ad(req, 0);
+    aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+                              crypto_req_done, &wait);
+
+    res = crypto_wait_req(crypto_aead_decrypt(req), &wait);
+
+    aead_request_free(req);
+
     if (unlikely(res)) {
-        goto out;
+        pr_err("tnet: decrypt failed: %d\n", res);
+        goto out_free;
     }
 
-    if (unlikely(crypto_memneq(tag, skb->data, CRYPT_TAG_LEN))) {
-        res = -EBADMSG;
-        goto out;
-    }
+    /* copy plaintext back into skb, strip tag */
+    memcpy(skb->data, dst, clen);
+    skb_trim(skb, clen);
 
-    skb_pull(skb, CRYPT_TAG_LEN);
-
-    memcpy(salt, skb->data, CRYPT_SALT_LEN);
-
-    res = hmac_sha256(ctx, salt, sizeof(salt), key);
-    if (unlikely(res)) {
-        goto out;
-    }
-
-    skb_pull(skb, CRYPT_SALT_LEN);
-
-    u8* prga = get_cpu_ptr(ctx->decrypt_prga);
-
-    res = crypt(skb->data, skb_headlen(skb), key, sizeof(key), prga);
-
-    put_cpu_ptr(ctx->decrypt_prga);
-
-out:
-    memzero_explicit(key, sizeof(key));
-    memzero_explicit(tag, sizeof(tag));
+out_free:
+    memzero_explicit(src, skb->len);
+    memzero_explicit(dst, clen);
+    kfree(src);
+    kfree(dst);
     return res;
 }
 
 struct crypt_ctx* crypt_init(const char* key)
 {
     struct crypt_ctx* ctx;
-    struct crypto_shash* tfm;
+    struct crypto_aead* aead;
+    struct crypto_shash* kdf;
+    u8 derived[32];
+    u8 aes_key[16];
     int err;
 
     if (!key || !*key) {
         return ERR_PTR(-EINVAL);
     }
 
+    kdf = crypto_alloc_shash("sha256", 0, 0);
+    if (IS_ERR(kdf)) {
+        return ERR_CAST(kdf);
+    }
+
+    {
+        SHASH_DESC_ON_STACK(desc, kdf);
+        desc->tfm = kdf;
+        err = crypto_shash_digest(desc, (const u8*)key, strlen(key), derived);
+        shash_desc_zero(desc);
+    }
+
+    crypto_free_shash(kdf);
+
+    if (err) {
+        return ERR_PTR(err);
+    }
+
+    memcpy(aes_key, derived, sizeof(aes_key));
+    memzero_explicit(derived, sizeof(derived));
+
     ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx) {
+        memzero_explicit(aes_key, sizeof(aes_key));
         return ERR_PTR(-ENOMEM);
     }
 
-    tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
-    if (IS_ERR(tfm)) {
-        err = PTR_ERR(tfm);
+    aead = crypto_alloc_aead("gcm(aes)", 0, 0);
+    if (IS_ERR(aead)) {
+        /* gcm/ghash may be modular (=m) and not auto-loaded.
+         * Explicitly request the modules, then retry. */
+        request_module("gcm");
+        request_module("ghash");
+
+        aead = crypto_alloc_aead("gcm(aes)", 0, 0);
+    }
+    if (IS_ERR(aead)) {
+        err = PTR_ERR(aead);
+        pr_err("tnet: failed to allocate gcm(aes): %d\n", err);
         goto err_ctx;
     }
 
-    err = crypto_shash_setkey(tfm, (const u8*)key, strlen(key));
+    err = crypto_aead_setkey(aead, aes_key, sizeof(aes_key));
+    memzero_explicit(aes_key, sizeof(aes_key));
     if (err) {
-        goto err_tfm;
+        goto err_aead;
     }
 
-    ctx->encrypt_prga = __alloc_percpu(MTU, 1);
-    if (!ctx->encrypt_prga) {
-        err = -ENOMEM;
-        goto err_tfm;
+    err = crypto_aead_setauthsize(aead, CRYPT_TAG_LEN);
+    if (err) {
+        goto err_aead;
     }
 
-    ctx->decrypt_prga = __alloc_percpu(MTU, 1);
-    if (!ctx->decrypt_prga) {
-        err = -ENOMEM;
-        goto err_alloc;
-    }
-
-    WRITE_ONCE(ctx->tfm, tfm);
+    WRITE_ONCE(ctx->aead, aead);
     return ctx;
 
-err_alloc:
-    free_percpu(ctx->encrypt_prga);
-err_tfm:
-    crypto_free_shash(tfm);
+err_aead:
+    crypto_free_aead(aead);
 err_ctx:
     kfree(ctx);
     return ERR_PTR(err);
@@ -237,17 +248,9 @@ err_ctx:
 void crypt_close(struct crypt_ctx* ctx)
 {
     if (ctx) {
-        if (ctx->encrypt_prga) {
-            free_percpu(ctx->encrypt_prga);
-            WRITE_ONCE(ctx->encrypt_prga, NULL);
-        }
-        if (ctx->decrypt_prga) {
-            free_percpu(ctx->decrypt_prga);
-            WRITE_ONCE(ctx->decrypt_prga, NULL);
-        }
-        if (ctx->tfm) {
-            crypto_free_shash(ctx->tfm);
-            WRITE_ONCE(ctx->tfm, NULL);
+        if (ctx->aead) {
+            crypto_free_aead(READ_ONCE(ctx->aead));
+            WRITE_ONCE(ctx->aead, NULL);
         }
         kfree(ctx);
     }
