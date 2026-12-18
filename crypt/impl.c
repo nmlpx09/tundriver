@@ -143,7 +143,7 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 
     sg_init_one(&sg_src, src, skb->len);
     sg_init_one(&sg_dst, dst, clen);
-    aead_request_set_crypt(req, &sg_src, &sg_dst, clen, nonce);
+    aead_request_set_crypt(req, &sg_src, &sg_dst, skb->len, nonce);
     aead_request_set_ad(req, 0);
     aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
                               crypto_req_done, &wait);
