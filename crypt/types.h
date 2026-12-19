@@ -7,10 +7,14 @@
 struct crypto_aead;
 struct aead_request;
 
+struct cpu_requests {
+    struct aead_request* encrypt;
+    struct aead_request* decrypt;
+};
+
 struct crypt_ctx {
     struct crypto_aead* aead;
-    struct aead_request __percpu* crypt_req_encrypt;
-    struct aead_request __percpu* crypt_req_decrypt;
+    struct cpu_requests __percpu* requests;
 };
 
 #endif

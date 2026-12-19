@@ -18,13 +18,35 @@
 #include "constants.h"
 #include "impl.h"
 
+static void crypt_requests_free(struct cpu_requests __percpu* requests)
+{
+    int cpu;
+
+    if (!requests) {
+        return;
+    }
+
+    for_each_possible_cpu(cpu) {
+        struct cpu_requests* r = per_cpu_ptr(requests, cpu);
+
+        if (r->encrypt) {
+            aead_request_free(r->encrypt);
+        }
+        if (r->decrypt) {
+            aead_request_free(r->decrypt);
+        }
+    }
+
+    free_percpu(requests);
+}
+
 int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 {
     if (unlikely(!ctx || !skb)) {
         return -EINVAL;
     }
 
-    if (unlikely(!ctx->crypt_req_encrypt)) {
+    if (unlikely(!ctx->requests)) {
         return -EINVAL;
     }
 
@@ -43,7 +65,7 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
     get_random_bytes(data, CRYPT_NONCE_LEN);
 
     preempt_disable();
-    struct aead_request* req = this_cpu_ptr(ctx->crypt_req_encrypt);
+    struct aead_request* req = this_cpu_ptr(ctx->requests)->encrypt;
     preempt_enable();
 
     struct scatterlist sg[2];
@@ -72,7 +94,7 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    if (unlikely(!ctx->crypt_req_decrypt)) {
+    if (unlikely(!ctx->requests)) {
         return -EINVAL;
     }
 
@@ -86,7 +108,7 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
     u8* tag = data + CRYPT_NONCE_LEN;
 
     preempt_disable();
-    struct aead_request* req = this_cpu_ptr(ctx->crypt_req_decrypt);
+    struct aead_request* req = this_cpu_ptr(ctx->requests)->decrypt;
     preempt_enable();
 
     struct scatterlist sg[2];
@@ -164,32 +186,34 @@ struct crypt_ctx* crypt_init(const char* key)
         goto err_aead;
     }
 
-    size_t reqsize = sizeof(struct aead_request) + crypto_aead_reqsize(aead);
-
-    ctx->crypt_req_encrypt = __alloc_percpu(reqsize, __alignof__(struct aead_request));
-    if (!ctx->crypt_req_encrypt) {
+    ctx->requests = alloc_percpu(struct cpu_requests);
+    if (!ctx->requests) {
         err = -ENOMEM;
         goto err_aead;
     }
 
-    ctx->crypt_req_decrypt = __alloc_percpu(reqsize, __alignof__(struct aead_request));
-    if (!ctx->crypt_req_decrypt) {
-        err = -ENOMEM;
-        goto err_req_enc;
-    }
-
     int cpu;
     for_each_possible_cpu(cpu) {
-        aead_request_set_tfm(per_cpu_ptr(ctx->crypt_req_encrypt, cpu), aead);
-        aead_request_set_tfm(per_cpu_ptr(ctx->crypt_req_decrypt, cpu), aead);
+        struct cpu_requests* req = per_cpu_ptr(ctx->requests, cpu);
+
+        req->encrypt = aead_request_alloc(aead, GFP_KERNEL);
+        if (!req->encrypt) {
+            err = -ENOMEM;
+            goto err_requests;
+        }
+
+        req->decrypt = aead_request_alloc(aead, GFP_KERNEL);
+        if (!req->decrypt) {
+            err = -ENOMEM;
+            goto err_requests;
+        }
     }
 
     WRITE_ONCE(ctx->aead, aead);
     return ctx;
 
-err_req_enc:
-    free_percpu(ctx->crypt_req_encrypt);
-    ctx->crypt_req_encrypt = NULL;
+err_requests:
+    crypt_requests_free(ctx->requests);
 err_aead:
     crypto_free_aead(aead);
 err_ctx:
@@ -200,14 +224,8 @@ err_ctx:
 void crypt_close(struct crypt_ctx* ctx)
 {
     if (ctx) {
-        if (ctx->crypt_req_encrypt) {
-            free_percpu(ctx->crypt_req_encrypt);
-            ctx->crypt_req_encrypt = NULL;
-        }
-        if (ctx->crypt_req_decrypt) {
-            free_percpu(ctx->crypt_req_decrypt);
-            ctx->crypt_req_decrypt = NULL;
-        }
+        crypt_requests_free(ctx->requests);
+        ctx->requests = NULL;
         struct crypto_aead* aead = READ_ONCE(ctx->aead);
         if (aead) {
             crypto_free_aead(aead);
