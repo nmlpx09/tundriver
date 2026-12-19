@@ -6,6 +6,9 @@
  */
 
 #include <linux/crypto.h>
+#include <linux/cpumask.h>
+#include <linux/percpu.h>
+#include <linux/preempt.h>
 #include <linux/random.h>
 #include <linux/scatterlist.h>
 #include <linux/skbuff.h>
@@ -21,8 +24,7 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    struct crypto_aead* aead = READ_ONCE(ctx->aead);
-    if (unlikely(!aead)) {
+    if (unlikely(!ctx->crypt_req_encrypt)) {
         return -EINVAL;
     }
 
@@ -35,10 +37,9 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 
     get_random_bytes(nonce, sizeof(nonce));
 
-    struct aead_request* req = aead_request_alloc(aead, GFP_KERNEL);
-    if (unlikely(!req)) {
-        return -ENOMEM;
-    }
+    preempt_disable();
+    struct aead_request* req = this_cpu_ptr(ctx->crypt_req_encrypt);
+    preempt_enable();
 
     skb_push(skb, CRYPT_NONCE_LEN + CRYPT_TAG_LEN);
 
@@ -53,8 +54,6 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
     aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG, crypto_req_done, &wait);
 
     res = crypto_wait_req(crypto_aead_encrypt(req), &wait);
-
-    aead_request_free(req);
 
     if (unlikely(res)) {
         return res;
@@ -71,8 +70,7 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    struct crypto_aead* aead = READ_ONCE(ctx->aead);
-    if (unlikely(!aead)) {
+    if (unlikely(!ctx->crypt_req_decrypt)) {
         return -EINVAL;
     }
 
@@ -84,10 +82,9 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
 
     memcpy(nonce, skb->data, CRYPT_NONCE_LEN);
 
-    struct aead_request* req = aead_request_alloc(aead, GFP_KERNEL);
-    if (unlikely(!req)) {
-        return -ENOMEM;
-    }
+    preempt_disable();
+    struct aead_request* req = this_cpu_ptr(ctx->crypt_req_decrypt);
+    preempt_enable();
 
     struct scatterlist sg[2];
     sg_init_table(sg, 2);
@@ -100,8 +97,6 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
     aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG, crypto_req_done, &wait);
 
     int res = crypto_wait_req(crypto_aead_decrypt(req), &wait);
-
-    aead_request_free(req);
 
     if (unlikely(res)) {
         return res;
@@ -166,9 +161,32 @@ struct crypt_ctx* crypt_init(const char* key)
         goto err_aead;
     }
 
+    size_t reqsize = sizeof(struct aead_request) + crypto_aead_reqsize(aead);
+
+    ctx->crypt_req_encrypt = __alloc_percpu(reqsize, __alignof__(struct aead_request));
+    if (!ctx->crypt_req_encrypt) {
+        err = -ENOMEM;
+        goto err_aead;
+    }
+
+    ctx->crypt_req_decrypt = __alloc_percpu(reqsize, __alignof__(struct aead_request));
+    if (!ctx->crypt_req_decrypt) {
+        err = -ENOMEM;
+        goto err_req_enc;
+    }
+
+    int cpu;
+    for_each_possible_cpu(cpu) {
+        aead_request_set_tfm(per_cpu_ptr(ctx->crypt_req_encrypt, cpu), aead);
+        aead_request_set_tfm(per_cpu_ptr(ctx->crypt_req_decrypt, cpu), aead);
+    }
+
     WRITE_ONCE(ctx->aead, aead);
     return ctx;
 
+err_req_enc:
+    free_percpu(ctx->crypt_req_encrypt);
+    ctx->crypt_req_encrypt = NULL;
 err_aead:
     crypto_free_aead(aead);
 err_ctx:
@@ -179,6 +197,14 @@ err_ctx:
 void crypt_close(struct crypt_ctx* ctx)
 {
     if (ctx) {
+        if (ctx->crypt_req_encrypt) {
+            free_percpu(ctx->crypt_req_encrypt);
+            ctx->crypt_req_encrypt = NULL;
+        }
+        if (ctx->crypt_req_decrypt) {
+            free_percpu(ctx->crypt_req_decrypt);
+            ctx->crypt_req_decrypt = NULL;
+        }
         struct crypto_aead* aead = READ_ONCE(ctx->aead);
         if (aead) {
             crypto_free_aead(aead);

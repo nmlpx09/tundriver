@@ -5,9 +5,12 @@
 #include <linux/types.h>
 
 struct crypto_aead;
+struct aead_request;
 
 struct crypt_ctx {
     struct crypto_aead* aead;
+    struct aead_request __percpu* crypt_req_encrypt;
+    struct aead_request __percpu* crypt_req_decrypt;
 };
 
 #endif
