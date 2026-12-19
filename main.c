@@ -188,7 +188,7 @@ static void rx(struct work_struct* work)
 
             skb_reset_network_header(skb);
 
-            if (unlikely(ip_hdr(skb)->version != 4)) {
+            if (unlikely(skb->len < sizeof(struct iphdr) || ip_hdr(skb)->version != 4)) {
                 dev_dstats_rx_dropped(dev);
                 dev_kfree_skb_any(skb);
                 continue;
