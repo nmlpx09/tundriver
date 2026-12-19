@@ -4,12 +4,13 @@
 
 #include <linux/types.h>
 
-struct crypto_shash;
+struct crypto_aead;
+struct aead_request;
 
 struct crypt_ctx {
-    struct crypto_shash* tfm;
-    u8 __percpu* encrypt_prga;
-    u8 __percpu* decrypt_prga;
+    struct crypto_aead* aead;
+    struct aead_request __percpu* crypt_req_encrypt;
+    struct aead_request __percpu* crypt_req_decrypt;
 };
 
 #endif
