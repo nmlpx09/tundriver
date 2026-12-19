@@ -14,8 +14,8 @@ Linux kernel module that creates a virtual network interface encapsulating IPv4 
 └─────────────┘     └─────────────┘
 ```
 
-- **Client mode**: sends all traffic to a fixed `dest_ip:dest_port`
-- **Server mode**: dynamically maps client inner IPv4 addresses to their return addresses (IPS rhashtable, RCU-protected lookup; entries persist for module lifetime)
+- **Client mode**: sends tunnel traffic to a fixed `dest_ip:dest_port`
+- **Server mode**: dynamically maps client inner IPv4 addresses to their return addresses (IPS rhashtable, RCU-protected lookup; entries persist for module lifetime). The lookup key is the last IPv4 octet, so clients must have distinct last octets; the default setup uses `10.0.3.0/24`.
 
 ### Data flow
 
@@ -27,13 +27,27 @@ rx: UDP recv (encap_rcv) → ptr_ring_produce_bh → queue_work_on(cpu)
          worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt (AEAD: verify tag, strip nonce+tag from headroom) → validate IPv4 → add eth header → netif_receive_skb_list
 ```
 
-TX is asynchronous: `ndo_start_xmit` enqueues skbs into a `ptr_ring` (lockless MPMC ring buffer) and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), encrypt, resolve the peer (server: IPS lookup; client: static endpoint), and send via `udp_tunnel_xmit_skb`. Round-robin CPU distribution parallelises encryption across cores.
+TX is asynchronous: `ndo_start_xmit` enqueues skbs into a bounded `ptr_ring` with separate producer and consumer locks and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), encrypt, resolve the peer (server: IPS lookup; client: static endpoint), and send via `udp_tunnel_xmit_skb`. Round-robin CPU distribution parallelises encryption across cores.
 
 RX is workqueue-based: the UDP `encap_rcv` callback enqueues skbs into a `ptr_ring` and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), decrypt, and push up via `netif_receive_skb_list`.
+
+Encryption and decryption operate in place on writable, linear skbs. The UDP
+payload layout is `nonce[12] | tag[16] | ciphertext`; both endpoints must use
+the same packet format and shared key. Authentication must succeed before a
+received packet is delivered to the network stack.
 
 ## Build & Install
 
 Requires kernel headers installed (`/lib/modules/$(uname -r)/build`). **Requires a 64-bit system** — `WRITE_ONCE` on `__be64` is non-atomic on 32-bit.
+
+The source uses recent kernel networking APIs, including `dev_dstats_*` and
+`net_device::lltx`. It does not build unchanged against Linux 6.8 headers.
+A minimum supported kernel version and a compatibility matrix have not yet
+been established; check that the module builds for the target kernel before
+installation.
+
+The setup scripts require root privileges and `modprobe`, `ip`, and `awk`.
+Server setup also uses `sysctl` and `iptables`.
 
 ### Makefile targets
 
@@ -54,11 +68,11 @@ Requires kernel headers installed (`/lib/modules/$(uname -r)/build`). **Requires
 | Variable  | Default               | Description                    |
 |-----------|-----------------------|--------------------------------|
 | `KVER`    | `$(uname -r)`         | Target kernel version          |
-| `DESTDIR` | (empty)               | Packaging root (debs, chroots) |
+| `DESTDIR` | (empty)               | Prefix for script, config and service installation; does not redirect module installation |
 
 ### Recommended workflow
 
-Build as user, `sudo` only for the copy step (avoids root-owned build artifacts):
+Build as user, then install as root:
 
 ```bash
 # client
@@ -66,6 +80,11 @@ make client && sudo make install_module && sudo make install_modprobe && sudo ma
 # server
 make server && sudo make install_module && sudo make install_modprobe && sudo make install_server
 ```
+
+Choose the client or server workflow for each host. Configure
+`/etc/modprobe.d/tnet.conf` as described below before connecting.
+`make install_modprobe` overwrites that file with the repository template;
+do not rerun it over a configured file without preserving your settings.
 
 ## Module Parameters
 
@@ -76,30 +95,42 @@ make server && sudo make install_module && sudo make install_modprobe && sudo ma
 | `src_port`  | int    | 0           | Source UDP port (server) |
 | `key`       | charp  | 0           | Encryption key          |
 
-**Client** uses `dest_ip`, `dest_port`, `key`. **Server** uses `src_port`, `key`
-(`dest_ip`/`dest_port` are unused on the server).
+**Client** uses `dest_ip`, `dest_port`, `key`. `src_port` optionally selects its
+local UDP port; the default `0` lets the kernel choose one. **Server** uses
+`src_port`, `key` (`dest_ip`/`dest_port` are unused for server transmission).
 
-The `key` is read from `/etc/modprobe.d/tnet.conf` (not the command line) — see
-[Key management](#key-management). Other params are passed on the `modprobe`
-command line by the setup script.
+Both setup scripts call `modprobe tnet` without module parameters. Configure
+the endpoint, port and key in `/etc/modprobe.d/tnet.conf`; `modprobe` passes
+those options to the module when loading it.
 
 ## Key management
 
-The encryption key lives in `/etc/tnet/key` (plain-text, `chmod 0600`,
-`root:root`). The setup script regenerates `/etc/modprobe.d/tnet.conf`
-(`options tnet key=<value>`, also `0600`) from it on every connect, so the key
-is delivered through modprobe config rather than the command line — it never
-appears in `ps`, `/proc/cmdline`, or the systemd journal.
+The shared key is stored in plain text in `/etc/modprobe.d/tnet.conf`, together
+with the other module options. Keep this file owned by root with mode `0600`.
+The scripts do not read `/etc/tnet/key` or regenerate the modprobe configuration.
 
 ```bash
-# one-time setup on each host:
-echo -n 'mysecretkey' | sudo tee /etc/tnet/key >/dev/null
-sudo chmod 600 /etc/tnet/key
-sudo chown root:root /etc/tnet/key
+# after make install_modprobe, on each host:
+sudo chown root:root /etc/modprobe.d/tnet.conf
+sudo chmod 600 /etc/modprobe.d/tnet.conf
+sudoedit /etc/modprobe.d/tnet.conf
 ```
 
-Rotate by overwriting `/etc/tnet/key`; the next `tun c` rewrites the modprobe
-config. Reload the module to pick up the new key (`tun d` then `tun c`).
+For a client, use a line of this form, replacing the placeholders:
+
+```text
+options tnet dest_ip=<SERVER_IPV4> dest_port=<SERVER_UDP_PORT> key=<SHARED_KEY>
+```
+
+For the server:
+
+```text
+options tnet src_port=<SERVER_UDP_PORT> key=<SHARED_KEY>
+```
+
+Use the same key on both endpoints. Editing the configuration does not change
+an already loaded module. To rotate the key, disconnect both endpoints with
+`tun d`, update their configurations, then reconnect with `tun c`.
 
 ## Routing (client)
 
@@ -127,14 +158,23 @@ No `dest_ip` route exception is needed — the fwmark handles de-looping. The
 client script auto-detects LAN subnets at connect time, adapting to any
 network (home `192.168.x.x`, corp `10.x.x.x`, etc.).
 
+Disconnect recomputes the LAN subnet list rather than saving the rules added
+at connect time. If routes change while connected, check for leftover rules
+with `ip rule show`. Table `51821` and rule priorities `100` and `200` must be
+coordinated with any existing policy routing configuration.
+
 ## Routing (server)
 
-The server uses standard NAT masquerade — no fwmark or separate table needed:
+The server script enables IPv4 forwarding and adds a NAT masquerade rule.
+It does not install a separate routing table or policy routing rules:
 
 - `sysctl net.ipv4.ip_forward=1`
 - `iptables -t nat -A POSTROUTING -s 10.0.3.0/24 -o <out_device> -j MASQUERADE`
 
 `<out_device>` is auto-detected as the interface used to reach `1.1.1.1`.
+Disconnect removes the NAT rule but does not restore the previous
+`net.ipv4.ip_forward` value. The script does not add firewall forwarding rules;
+the host firewall must allow the intended traffic.
 
 ## Usage
 
@@ -174,7 +214,7 @@ client.sh        Client setup script (installed as /usr/bin/tun)
 server.sh        Server setup script (installed as /usr/bin/tun)
 tnet.conf        modprobe config template (installed as /etc/modprobe.d/tnet.conf)
 tunnel.service   systemd unit for the server
-rules.v4         iptables rules for the server (filter + nat tables)
+rules.v4         Example server iptables rules (not loaded by the setup scripts)
 main.c           Module init/exit, netdevice ops, encap_rcv, async TX/RX (ptr_ring + workqueue)
 types.h          tun_ctx, worker definitions
 sock/impl.c      Kernel UDP socket (bind, udp_tunnel xmit)
