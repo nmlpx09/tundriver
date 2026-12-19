@@ -27,13 +27,13 @@ static void crypt_requests_free(struct cpu_requests __percpu* requests)
     }
 
     for_each_possible_cpu(cpu) {
-        struct cpu_requests* r = per_cpu_ptr(requests, cpu);
+        struct cpu_requests* req = per_cpu_ptr(requests, cpu);
 
-        if (r->encrypt) {
-            aead_request_free(r->encrypt);
+        if (req->encrypt) {
+            aead_request_free(req->encrypt);
         }
-        if (r->decrypt) {
-            aead_request_free(r->decrypt);
+        if (req->decrypt) {
+            aead_request_free(req->decrypt);
         }
     }
 
