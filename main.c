@@ -317,8 +317,7 @@ static void dsetup(struct net_device* dev)
     dev->flags &= ~IFF_MULTICAST;
     dev->pcpu_stat_type = NETDEV_PCPU_STAT_DSTATS;
     dev->mtu = MTU;
-    dev->needed_headroom = sizeof(struct iphdr) + sizeof(struct udphdr) + CRYPT_NONCE_LEN;
-    dev->needed_tailroom = CRYPT_TAG_LEN;
+    dev->needed_headroom = sizeof(struct iphdr) + sizeof(struct udphdr) + CRYPT_NONCE_LEN + CRYPT_TAG_LEN;
 
     eth_hw_addr_random(dev);
 }

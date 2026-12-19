@@ -26,8 +26,9 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    if (unlikely(skb_headroom(skb) < CRYPT_NONCE_LEN || skb_tailroom(skb) < CRYPT_TAG_LEN)) {
-        return -ENOMEM;
+    int res = skb_cow_head(skb, CRYPT_NONCE_LEN + CRYPT_TAG_LEN);
+    if (unlikely(res)) {
+        return res;
     }
 
     u8 nonce[CRYPT_NONCE_LEN];
@@ -39,15 +40,19 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -ENOMEM;
     }
 
-    struct scatterlist sg;
-    sg_init_one(&sg, skb->data, skb->len + CRYPT_TAG_LEN);
+    skb_push(skb, CRYPT_NONCE_LEN + CRYPT_TAG_LEN);
+
+    struct scatterlist sg[2];
+    sg_init_table(sg, 2);
+    sg_set_buf(&sg[0], skb->data + CRYPT_NONCE_LEN + CRYPT_TAG_LEN, skb->len - CRYPT_NONCE_LEN - CRYPT_TAG_LEN);
+    sg_set_buf(&sg[1], skb->data + CRYPT_NONCE_LEN, CRYPT_TAG_LEN);
 
     DECLARE_CRYPTO_WAIT(wait);
-    aead_request_set_crypt(req, &sg, &sg, skb->len, nonce);
+    aead_request_set_crypt(req, sg, sg, skb->len - CRYPT_NONCE_LEN - CRYPT_TAG_LEN, nonce);
     aead_request_set_ad(req, 0);
     aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG, crypto_req_done, &wait);
 
-    int res = crypto_wait_req(crypto_aead_encrypt(req), &wait);
+    res = crypto_wait_req(crypto_aead_encrypt(req), &wait);
 
     aead_request_free(req);
 
@@ -55,9 +60,7 @@ int encrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return res;
     }
 
-    skb_put(skb, CRYPT_TAG_LEN);
-
-    memcpy(skb_push(skb, CRYPT_NONCE_LEN), nonce, CRYPT_NONCE_LEN);
+    memcpy(skb->data, nonce, CRYPT_NONCE_LEN);
 
     return 0;
 }
@@ -80,18 +83,19 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
     u8 nonce[CRYPT_NONCE_LEN];
 
     memcpy(nonce, skb->data, CRYPT_NONCE_LEN);
-    skb_pull(skb, CRYPT_NONCE_LEN);
 
     struct aead_request* req = aead_request_alloc(aead, GFP_KERNEL);
     if (unlikely(!req)) {
         return -ENOMEM;
     }
 
-    struct scatterlist sg;
-    sg_init_one(&sg, skb->data, skb->len);
+    struct scatterlist sg[2];
+    sg_init_table(sg, 2);
+    sg_set_buf(&sg[0], skb->data + CRYPT_NONCE_LEN + CRYPT_TAG_LEN, skb->len - CRYPT_NONCE_LEN - CRYPT_TAG_LEN);
+    sg_set_buf(&sg[1], skb->data + CRYPT_NONCE_LEN, CRYPT_TAG_LEN);
 
     DECLARE_CRYPTO_WAIT(wait);
-    aead_request_set_crypt(req, &sg, &sg, skb->len, nonce);
+    aead_request_set_crypt(req, sg, sg, skb->len - CRYPT_NONCE_LEN, nonce);
     aead_request_set_ad(req, 0);
     aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG, crypto_req_done, &wait);
 
@@ -103,7 +107,7 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return res;
     }
 
-    skb_trim(skb, skb->len - CRYPT_TAG_LEN);
+    skb_pull(skb, CRYPT_NONCE_LEN + CRYPT_TAG_LEN);
 
     return 0;
 }
