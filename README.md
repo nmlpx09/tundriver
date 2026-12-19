@@ -21,10 +21,10 @@ Linux kernel module that creates a virtual network interface encapsulating IPv4 
 
 ```
 tx: ndo_start_xmit → skb_orphan → ptr_ring_produce_bh → queue_work_on(cpu)
-         worker: ptr_ring_consume_batched_bh → ensure_writable + linearize → strip eth → validate IPv4 → encrypt (AES-128-GCM: nonce in headroom, tag in tailroom) → resolve peer → UDP send
+         worker: ptr_ring_consume_batched_bh → ensure_writable + linearize → strip eth → validate IPv4 → encrypt (AEAD: nonce in headroom, tag in tailroom) → resolve peer → UDP send
 
 rx: UDP recv (encap_rcv) → ptr_ring_produce_bh → queue_work_on(cpu)
-         worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt (AES-128-GCM: verify tag, strip nonce/tag) → validate IPv4 → add eth header → netif_receive_skb_list
+         worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt (AEAD: verify tag, strip nonce/tag) → validate IPv4 → add eth header → netif_receive_skb_list
 ```
 
 TX is asynchronous: `ndo_start_xmit` enqueues skbs into a `ptr_ring` (lockless MPMC ring buffer) and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), encrypt, resolve the peer (server: IPS lookup; client: static endpoint), and send via `udp_tunnel_xmit_skb`. Round-robin CPU distribution parallelises encryption across cores.
@@ -179,7 +179,7 @@ main.c           Module init/exit, netdevice ops, encap_rcv, async TX/RX (ptr_ri
 types.h          tun_ctx, worker definitions
 sock/impl.c      Kernel UDP socket (bind, udp_tunnel xmit)
 sock/impl.h
-crypt/impl.c     Encrypt/decrypt (AES-128-GCM AEAD: nonce in headroom, tag in tailroom)
+crypt/impl.c     Encrypt/decrypt (AEAD: nonce in headroom, tag in tailroom)
 crypt/impl.h
 crypt/types.h    crypt_ctx
 ips/impl.c       IPS rhashtable (add/get/close, RCU lookup)
