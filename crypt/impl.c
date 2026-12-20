@@ -98,7 +98,7 @@ int decrypt(struct crypt_ctx* ctx, struct sk_buff* skb)
         return -EINVAL;
     }
 
-    if (unlikely(skb->len < CRYPT_NONCE_LEN + CRYPT_TAG_LEN)) {
+    if (unlikely(skb->len <= CRYPT_NONCE_LEN + CRYPT_TAG_LEN)) {
         return -EINVAL;
     }
 
