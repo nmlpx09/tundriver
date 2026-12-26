@@ -176,6 +176,62 @@ Disconnect removes the NAT rule but does not restore the previous
 `net.ipv4.ip_forward` value. The script does not add firewall forwarding rules;
 the host firewall must allow the intended traffic.
 
+## Firewall
+
+`server.v4` and `proxy.v4` are example `iptables`-save rulesets for hardening
+the server and a forwarding proxy in front of it. They are **not** loaded by
+the setup scripts — install them manually with
+`iptables-restore < server.v4` (or `proxy.v4`) on the relevant host. The
+NAT rule `server.sh` adds is reproduced inside `server.v4` for completeness;
+if you restore `server.v4`, do not also run `tun c` on the server, or it will
+add a duplicate MASQUERADE rule.
+
+Both rulesets set a default-drop policy on `INPUT`/`OUTPUT` and normalize the
+forwarded TTL to 64 in `mangle` (`-A FORWARD -j TTL --ttl-set 64`), which
+hides the tunnel hop from downstream observers.
+
+### `server.v4` (server host)
+
+Default policies: `INPUT DROP`, `FORWARD DROP`, `OUTPUT DROP` (deny by
+default).
+
+| Table  | Rule | Purpose |
+|--------|------|---------|
+| mangle | `FORWARD -j TTL --ttl-set 64` | Normalize forwarded TTL to 64 |
+| filter | `INPUT -p udp --dport 69 -m state --state NEW,ESTABLISHED -j ACCEPT` | Allow inbound tnet UDP (`69` = `<SERVER_UDP_PORT>`) |
+| filter | `INPUT -p tcp --dport 22 -m state --state NEW,ESTABLISHED -j ACCEPT` | Allow inbound SSH for administration |
+| filter | `FORWARD -s 10.0.3.0/24 -j ACCEPT` and `FORWARD -d 10.0.3.0/24 -j ACCEPT` | Permit forwarding to/from the tunnel subnet |
+| filter | `OUTPUT -p udp --sport 69 -m state --state ESTABLISHED -j ACCEPT` | Allow tnet UDP replies |
+| filter | `OUTPUT -p tcp --sport 22 -m state --state ESTABLISHED -j ACCEPT` | Allow SSH replies |
+
+Adjust `--dport 69`, `--sport 69`, the `10.0.3.0/24` subnet,
+match your `src_port`, tunnel subnet.
+
+### `proxy.v4` (front-end proxy / relay)
+
+A host that receives client UDP on a public port and DNATs it to the server.
+It does not terminate the tunnel — it is a stateless UDP forwarder; the
+AEAD-encrypted payload is unwrapped only by the real server. Clients point
+`dest_ip`/`dest_port` at the proxy's public IP and the proxy's listening
+port (e.g. `443`).
+
+Default policies: `INPUT DROP`, `FORWARD ACCEPT`, `OUTPUT DROP`.
+
+| Table  | Rule | Purpose |
+|--------|------|---------|
+| mangle | `FORWARD -j TTL --ttl-set 64` | Normalize forwarded TTL to 64 |
+| filter | `INPUT -p tcp --dport 22 -m state --state NEW,ESTABLISHED -j ACCEPT` | Allow inbound SSH for administration |
+| filter | `OUTPUT -p tcp --sport 22 -m state --state ESTABLISHED -j ACCEPT` | Allow SSH replies |
+| filter | `FORWARD ACCEPT` (default) | Let DNAT'd UDP pass through to the server |
+| nat    | `PREROUTING -p udp --dport 443 -j DNAT --to-destination <server_ip>` | Forward client UDP/443 to the server |
+| nat    | `POSTROUTING -j MASQUERADE` | SNAT forwarded traffic so replies come back through the proxy |
+
+`<server_ip>` is the tnet server's reachable address. The DNAT keeps the
+destination port unchanged, so the server's `src_port` (and its INPUT
+allow-rule) must also be `443` — or append `:<port>` to
+`--to-destination` to remap it (e.g. `--to-destination <server_ip>:69` to
+match the example `server.v4`).
+
 ## Usage
 
 After `make install_module` + `make install_modprobe` + `make install_client` /
@@ -214,7 +270,8 @@ client.sh        Client setup script (installed as /usr/bin/tun)
 server.sh        Server setup script (installed as /usr/bin/tun)
 tnet.conf        modprobe config template (installed as /etc/modprobe.d/tnet.conf)
 tunnel.service   systemd unit for the server
-rules.v4         Example server iptables rules (not loaded by the setup scripts)
+server.v4        Example server iptables ruleset (not loaded by the setup scripts)
+proxy.v4         Example front-end proxy iptables ruleset (not loaded by the setup scripts)
 main.c           Module init/exit, netdevice ops, encap_rcv, async TX/RX (ptr_ring + workqueue)
 types.h          tun_ctx, worker definitions
 sock/impl.c      Kernel UDP socket (bind, udp_tunnel xmit)
