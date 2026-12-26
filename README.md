@@ -132,7 +132,12 @@ Use the same key on both endpoints. Editing the configuration does not change
 an already loaded module. To rotate the key, disconnect both endpoints with
 `tun d`, update their configurations, then reconnect with `tun c`.
 
-## Routing (client)
+## Routing
+
+Routing setup differs between client and server. Both are applied by the
+`tun c` / `tun d` wrapper installed from `client.sh` / `server.sh`.
+
+### Client
 
 The client uses fwmark + a separate routing table to avoid the routing loop
 (tunnel's own UDP packets must egress the physical NIC, not the tunnel):
@@ -163,7 +168,7 @@ at connect time. If routes change while connected, check for leftover rules
 with `ip rule show`. Table `51821` and rule priorities `100` and `200` must be
 coordinated with any existing policy routing configuration.
 
-## Routing (server)
+### Server
 
 The server script enables IPv4 forwarding and adds a NAT masquerade rule.
 It does not install a separate routing table or policy routing rules:
@@ -181,19 +186,22 @@ the host firewall must allow the intended traffic.
 `server.v4` and `proxy.v4` are example `iptables`-save rulesets for hardening
 the server and a forwarding proxy in front of it. They are **not** loaded by
 the setup scripts — install them manually with
-`iptables-restore < server.v4` (or `proxy.v4`) on the relevant host. The
-NAT rule `server.sh` adds is reproduced inside `server.v4` for completeness;
-if you restore `server.v4`, do not also run `tun c` on the server, or it will
-add a duplicate MASQUERADE rule.
+`iptables-restore < server.v4` (or `proxy.v4`) on the relevant host.
 
 Both rulesets set a default-drop policy on `INPUT`/`OUTPUT` and normalize the
 forwarded TTL to 64 in `mangle` (`-A FORWARD -j TTL --ttl-set 64`), which
 hides the tunnel hop from downstream observers.
 
+`server.v4` contains only static hardening rules — its `nat` table is empty
+(policies only). The MASQUERADE rule for tunneled clients is added dynamically
+by `tun c` (via `server.sh`) on top of whatever `nat` policy is already in
+place, so the intended workflow is: restore `server.v4` first, then run
+`tun c`. Restoring `server.v4` does **not** duplicate the MASQUERADE rule.
+
 ### `server.v4` (server host)
 
 Default policies: `INPUT DROP`, `FORWARD DROP`, `OUTPUT DROP` (deny by
-default).
+default); `nat` table empty (MASQUERADE added separately by `tun c`).
 
 | Table  | Rule | Purpose |
 |--------|------|---------|
@@ -204,8 +212,8 @@ default).
 | filter | `OUTPUT -p udp --sport 69 -m state --state ESTABLISHED -j ACCEPT` | Allow tnet UDP replies |
 | filter | `OUTPUT -p tcp --sport 22 -m state --state ESTABLISHED -j ACCEPT` | Allow SSH replies |
 
-Adjust `--dport 69`, `--sport 69`, the `10.0.3.0/24` subnet,
-match your `src_port`, tunnel subnet.
+Adjust `--dport 69`, `--sport 69`, and the `10.0.3.0/24` subnet to match your
+`src_port` and tunnel subnet.
 
 ### `proxy.v4` (front-end proxy / relay)
 
