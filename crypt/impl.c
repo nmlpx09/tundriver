@@ -157,26 +157,21 @@ struct crypt_ctx* crypt_init(const char* key)
         return ERR_PTR(err);
     }
 
-    u8 aes_key[16];
-
-    memcpy(aes_key, derived, sizeof(aes_key));
-    memzero_explicit(derived, sizeof(derived));
-
     struct crypt_ctx* ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx) {
-        memzero_explicit(aes_key, sizeof(aes_key));
+        memzero_explicit(derived, sizeof(derived));
         return ERR_PTR(-ENOMEM);
     }
 
-    struct crypto_aead* aead = crypto_alloc_aead("gcm(aes)", 0, 0);
+    struct crypto_aead* aead = crypto_alloc_aead("rfc7539(chacha20,poly1305)", 0, 0);
 
     if (IS_ERR(aead)) {
         err = PTR_ERR(aead);
         goto err_ctx;
     }
 
-    err = crypto_aead_setkey(aead, aes_key, sizeof(aes_key));
-    memzero_explicit(aes_key, sizeof(aes_key));
+    err = crypto_aead_setkey(aead, derived, sizeof(derived));
+    memzero_explicit(derived, sizeof(derived));
     if (err) {
         goto err_aead;
     }
@@ -217,6 +212,7 @@ err_requests:
 err_aead:
     crypto_free_aead(aead);
 err_ctx:
+    memzero_explicit(derived, sizeof(derived));
     kfree(ctx);
     return ERR_PTR(err);
 }

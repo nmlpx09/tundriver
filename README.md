@@ -21,20 +21,24 @@ Linux kernel module that creates a virtual network interface encapsulating IPv4 
 
 ```
 tx: ndo_start_xmit → skb_orphan → ptr_ring_produce_bh → queue_work_on(cpu)
-         worker: ptr_ring_consume_batched_bh → ensure_writable + linearize → strip eth → validate IPv4 → encrypt (AEAD: nonce+tag in headroom) → resolve peer → UDP send
+         worker: ptr_ring_consume_batched_bh → ensure_writable + linearize → strip eth → validate IPv4 → encrypt (ChaCha20-Poly1305: nonce+tag in headroom) → resolve peer → UDP send
 
 rx: UDP recv (encap_rcv) → ptr_ring_produce_bh → queue_work_on(cpu)
-         worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt (AEAD: verify tag, strip nonce+tag from headroom) → validate IPv4 → add eth header → netif_receive_skb_list
+         worker: ptr_ring_consume_batched_bh → validate length → ensure_writable + linearize → strip UDP header → decrypt (ChaCha20-Poly1305: verify tag, strip nonce+tag from headroom) → validate IPv4 → add eth header → netif_receive_skb_list
 ```
 
 TX is asynchronous: `ndo_start_xmit` enqueues skbs into a bounded `ptr_ring` with separate producer and consumer locks and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), encrypt, resolve the peer (server: IPS lookup; client: static endpoint), and send via `udp_tunnel_xmit_skb`. Round-robin CPU distribution parallelises encryption across cores.
 
 RX is workqueue-based: the UDP `encap_rcv` callback enqueues skbs into a `ptr_ring` and schedules a per-CPU worker via `queue_work_on`. Workers drain the ring in batches (`BATCH`), decrypt, and push up via `netif_receive_skb_list`.
 
-Encryption and decryption operate in place on writable, linear skbs. The UDP
-payload layout is `nonce[12] | tag[16] | ciphertext`; both endpoints must use
-the same packet format and shared key. Authentication must succeed before a
-received packet is delivered to the network stack.
+Encryption and decryption operate in place on writable, linear skbs using
+ChaCha20-Poly1305 (RFC 8439). The UDP payload layout is
+`nonce[12] | tag[16] | ciphertext`; both endpoints must use the same packet
+format and shared key. The `key=` module parameter is hashed with SHA-256 to
+derive the 256-bit ChaCha20 key. A fresh random 96-bit nonce is drawn per
+packet, so nonces do not repeat under the birthday bound (≈2⁴⁸ messages per
+key). Authentication must succeed before a received packet is delivered to the
+network stack.
 
 ## Build & Install
 
@@ -284,7 +288,7 @@ main.c           Module init/exit, netdevice ops, encap_rcv, async TX/RX (ptr_ri
 types.h          tun_ctx, worker definitions
 sock/impl.c      Kernel UDP socket (bind, udp_tunnel xmit)
 sock/impl.h
-crypt/impl.c     Encrypt/decrypt (AEAD: nonce+tag in headroom)
+crypt/impl.c     Encrypt/decrypt (ChaCha20-Poly1305: nonce+tag in headroom)
 crypt/impl.h
 crypt/types.h    crypt_ctx
 ips/impl.c       IPS rhashtable (add/get/close, RCU lookup)
