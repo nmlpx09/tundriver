@@ -74,6 +74,29 @@ Server setup also uses `sysctl` and `iptables`.
 | `KVER`    | `$(uname -r)`         | Target kernel version          |
 | `DESTDIR` | (empty)               | Prefix for script, config and service installation; does not redirect module installation |
 
+### SIMD cipher
+
+The AEAD is ChaCha20-Poly1305 (RFC 8439) regardless of the selected
+implementation. The kernel crypto driver is chosen at compile time by
+the `CRYPT_USE_SIMD` define (`constants.h`):
+
+- defined (default) — `rfc7539(chacha20-simd,poly1305-simd)` (SIMD-accelerated)
+- undefined — `rfc7539(chacha20,poly1305)` (generic software)
+
+SIMD is enabled by default via `ccflags-y += -DCRYPT_USE_SIMD` in the
+`Makefile`. To build with the generic implementation instead, remove
+(or comment out) that line:
+
+```make
+# ccflags-y += -DCRYPT_USE_SIMD
+```
+
+then build normally. The on-wire format (nonce/tag layout, SHA-256 key
+derivation) is identical in both cases, so a SIMD endpoint is
+interoperable with a non-SIMD one. Use the generic variant if the
+target CPU lacks the relevant SIMD extensions or if the kernel was
+built without them.
+
 ### Recommended workflow
 
 Build as user, then install as root:
