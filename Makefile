@@ -8,7 +8,6 @@ obj-m += tnet.o
 tnet-y := main.o sock/impl.o crypt/impl.o ips/impl.o
 
 ccflags-y += -I$(src)
-ccflags-y += -DCRYPT_USE_SIMD
 
 ifdef SERVER
 ccflags-y += -DSERVER

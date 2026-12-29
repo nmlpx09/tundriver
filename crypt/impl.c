@@ -163,7 +163,7 @@ struct crypt_ctx* crypt_init(const char* key)
         return ERR_PTR(-ENOMEM);
     }
 
-    struct crypto_aead* aead = crypto_alloc_aead(CRYPT_CIPHER, 0, 0);
+    struct crypto_aead* aead = crypto_alloc_aead("rfc7539(chacha20,poly1305)", 0, 0);
 
     if (IS_ERR(aead)) {
         err = PTR_ERR(aead);

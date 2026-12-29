@@ -9,10 +9,4 @@
 #define BATCH 32
 #define FWMARK 0x6e74
 
-#ifdef CRYPT_USE_SIMD
-#define CRYPT_CIPHER "rfc7539(chacha20-simd,poly1305-simd)"
-#else
-#define CRYPT_CIPHER "rfc7539(chacha20,poly1305)"
-#endif
-
 #endif
